@@ -1,6 +1,6 @@
 use crownui::kit::{
     INTER_FAMILY, icons, provide_configured_theme, sidebar_item, sidebar_with_header,
-    title_bar_spacer, use_theme, window_controls,
+    title_bar_spacer, window_controls,
 };
 use crownui::prelude::{Listeners, Styled, View, bind, component};
 use tokio::runtime::Handle;
@@ -21,21 +21,15 @@ pub(crate) fn root(rig_runtime: Handle) -> impl View {
 }
 
 pub(crate) fn shell(store: Store) -> impl View {
-    component(move |cx| {
-        let theme = use_theme(cx);
-        sidebar_with_header(
-            (
-                page_item(store, "Overview", icons::HOUSE, Page::Overview),
-                page_item(store, "Benchmark", icons::CHART_LINE, Page::Benchmark),
-            ),
-            (title_bar_spacer(), window_controls()),
-            page(store).p(CONTENT_PADDING),
-        )
-        .bg(bind(move |runtime| {
-            theme.with(runtime, |theme| theme.surface.bg)
-        }))
-        .font_family(INTER_FAMILY)
-    })
+    sidebar_with_header(
+        (
+            page_item(store, "Overview", icons::HOUSE, Page::Overview),
+            page_item(store, "Benchmark", icons::CHART_LINE, Page::Benchmark),
+        ),
+        (title_bar_spacer(), window_controls()),
+        page(store).p(CONTENT_PADDING),
+    )
+    .font_family(INTER_FAMILY)
 }
 
 fn page_item(store: Store, label: &'static str, icon: &'static str, target: Page) -> impl View {

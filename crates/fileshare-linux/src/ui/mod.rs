@@ -14,6 +14,7 @@ mod worker;
 use anyhow::Context;
 use crownui::AppConfig;
 use crownui::kit::{INTER_FAMILY, inter_font};
+use crownui::prelude::TRANSPARENT;
 
 const INITIAL_SIZE: (u32, u32) = (980, 700);
 const MIN_SIZE: (u32, u32) = (720, 520);
@@ -27,6 +28,7 @@ pub(crate) fn run() -> anyhow::Result<()> {
         .app_id("fileshare-linux")
         .size(INITIAL_SIZE.0, INITIAL_SIZE.1)
         .min_size(MIN_SIZE.0, MIN_SIZE.1)
+        .clear_color(TRANSPARENT)
         .font(inter_font().to_vec(), Some(INTER_FAMILY));
     crownui::run(root::root(rig_runtime.handle().clone()), config).context("the window failed")?;
     Ok(())
