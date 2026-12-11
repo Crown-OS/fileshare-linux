@@ -6,15 +6,18 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use ffsp_linux::medium::{BluetoothMedium, TcpMedium, UsbMedium, tcp};
 use ffsp_linux::{FileLinkStore, net};
+use ffsp_protocol::control::EndReason;
 use ffsp_protocol::device::{Capabilities, DeviceClass, DeviceId};
 use ffsp_protocol::engine::{
     AdoptedLane, Diagnostic, Engine, EngineCommand, EngineConfig, EngineEvent, EngineEvents,
-    Tuning, start,
+    LinkPolicy, Tuning, start,
 };
-use ffsp_protocol::medium::Medium;
+use ffsp_protocol::medium::{LaneProfile, Medium};
 use ffsp_protocol::metrics::TransferReport;
 use ffsp_protocol::platform::PowerHint;
 use ffsp_protocol::wire::LaneId;
+
+use crate::consent::{self, Asker, LinkTrust, OfferConsent, Terminal};
 
 /// How long to wait for the phone to appear on a medium before giving up on it.
 const MEDIUM_TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,7 +31,20 @@ pub(crate) struct RigOptions {
     pub(crate) port: u16,
     pub(crate) destination: PathBuf,
     pub(crate) name: String,
+    /// Bring the USB lane up as IP over an iPhone's USB tether instead of Android accessory mode.
+    pub(crate) usb_net: bool,
+    pub(crate) usb_net_port: u16,
+    /// What to do when a device this machine has never seen asks to link.
+    pub(crate) link_trust: LinkTrust,
+    /// What to do when the phone offers a file.
+    pub(crate) offers: OfferConsent,
+    /// The largest offer this end will take; anything bigger is declined before a byte is
+    /// written.
+    pub(crate) max_receive_bytes: u64,
 }
+
+/// The default cap on one received offer.
+pub(crate) const DEFAULT_MAX_RECEIVE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 impl Default for RigOptions {
     fn default() -> Self {
@@ -41,6 +57,11 @@ impl Default for RigOptions {
             port: tcp::DEFAULT_PORT,
             destination: PathBuf::from("."),
             name: hostname(),
+            usb_net: false,
+            usb_net_port: tcp::DEFAULT_PORT + tcp::USB_NET_PORT_OFFSET,
+            link_trust: LinkTrust::Ask,
+            offers: OfferConsent::Ask,
+            max_receive_bytes: DEFAULT_MAX_RECEIVE_BYTES,
         }
     }
 }
@@ -56,13 +77,19 @@ pub(crate) struct Rig {
     events: EngineEvents,
     options: RigOptions,
     tcp: Option<Arc<TcpMedium>>,
+    usb_tcp: Option<Arc<TcpMedium>>,
     peer: Option<DeviceId>,
+    asker: Box<dyn Asker + Send>,
 }
 
 impl Rig {
     pub(crate) fn start(options: RigOptions) -> Result<Self> {
         let store = Arc::new(FileLinkStore::open(FileLinkStore::default_path())?);
         let identity = store.identity()?;
+        tracing::info!(
+            device = consent::full_id(&identity.device_id()),
+            "this computer's device id"
+        );
         std::fs::create_dir_all(&options.destination)
             .with_context(|| format!("creating {}", options.destination.display()))?;
 
@@ -72,7 +99,11 @@ impl Rig {
             .with_capabilities(capabilities_of(&options.mediums))
             // Balanced caps bulk lanes at two, which would quietly drop one of the three
             // mediums and read as a slow medium rather than a missing one.
-            .with_tuning(Tuning::for_power(PowerHint::Unconstrained));
+            .with_tuning(Tuning::for_power(PowerHint::Unconstrained))
+            // A device this machine has never seen is asked about before it is trusted; see
+            // `consent`.
+            .with_link_policy(LinkPolicy::Confirm)
+            .with_max_receive_bytes(options.max_receive_bytes);
 
         let (engine, events) = start(config);
         Ok(Self {
@@ -80,7 +111,9 @@ impl Rig {
             events,
             options,
             tcp: None,
+            usb_tcp: None,
             peer: None,
+            asker: Box::new(Terminal),
         })
     }
 
@@ -142,7 +175,25 @@ impl Rig {
 
         loop {
             match self.next_event().await? {
-                EngineEvent::LinkSettled { device, accepted } if accepted => return Ok(device),
+                EngineEvent::LinkRequested { device, code } => {
+                    let accepted = consent::decide_link(
+                        &self.options.link_trust,
+                        &device,
+                        &code,
+                        &mut *self.asker,
+                    );
+                    self.engine.send(EngineCommand::ConfirmLink {
+                        peer: device,
+                        accepted,
+                    })?;
+                }
+                EngineEvent::LinkSettled { device, accepted } => {
+                    if accepted {
+                        tracing::info!(device = consent::full_id(&device), "linked");
+                        return Ok(device);
+                    }
+                    bail!("the link with {} was refused", consent::full_id(&device))
+                }
                 EngineEvent::Diagnostic(Diagnostic::LaneFailed { reason, .. }) => {
                     bail!("the first lane failed: {reason}")
                 }
@@ -153,17 +204,23 @@ impl Rig {
 
     /// Adds a medium to a session that already exists.
     async fn join(&mut self, peer: DeviceId, medium: Medium) -> Result<()> {
+        let usb_net = medium == Medium::UsbAccessory && self.options.usb_net;
         let endpoint = match medium {
             Medium::WifiInfra => {
                 let interface = net::preferred_interface()?;
                 format!("{}:{}", interface.address, self.options.port)
+            }
+            // The phone reads "address:port" and dials it over its wired interface.
+            Medium::UsbAccessory if usb_net => {
+                let listener = self.usb_listener().await?;
+                listener.local_addr()?.to_string()
             }
             _ => describe(medium),
         };
         // Claimed before the invite: claiming flushes the pipe, and once invited the phone's
         // first frame would be flushed along with the leftovers.
         let mut usb = match medium {
-            Medium::UsbAccessory => Some(
+            Medium::UsbAccessory if !usb_net => Some(
                 tokio::time::timeout(MEDIUM_TIMEOUT, UsbMedium::new(&self.options.name).open())
                     .await
                     .with_context(|| {
@@ -186,6 +243,12 @@ impl Rig {
                     let listener = self.listener().await?;
                     let (channel, _) = listener.accept().await?;
                     Ok::<_, anyhow::Error>(channel)
+                }
+                Medium::UsbAccessory if usb_net => {
+                    let listener = self.usb_listener().await?;
+                    let (channel, peer) = listener.accept().await?;
+                    tracing::info!(%peer, "USB tether connected");
+                    Ok(channel)
                 }
                 Medium::UsbAccessory => usb
                     .take()
@@ -223,6 +286,24 @@ impl Rig {
         Ok(listener)
     }
 
+    /// Listener on the iPhone USB tether's address (ipheth), carrying the USB lane profile.
+    async fn usb_listener(&mut self) -> Result<Arc<TcpMedium>> {
+        if let Some(listener) = &self.usb_tcp {
+            return Ok(Arc::clone(listener));
+        }
+        let interface = net::usb_tether_interface()?.ok_or_else(|| {
+            anyhow!(
+                "no iPhone USB tether is up: plug the phone in, trust this computer, turn on \
+                 Personal Hotspot, and check `ip addr` shows an address on the ipheth interface"
+            )
+        })?;
+        let address = SocketAddr::new(IpAddr::V4(interface.address), self.options.usb_net_port);
+        let listener = Arc::new(TcpMedium::bind_with(address, LaneProfile::USB_ACCESSORY).await?);
+        tracing::info!(interface = %interface.name, %address, "listening on the USB tether");
+        self.usb_tcp = Some(Arc::clone(&listener));
+        Ok(listener)
+    }
+
     async fn await_invite(&mut self, medium: Medium) -> Result<LaneId> {
         loop {
             match self.next_event().await? {
@@ -245,7 +326,7 @@ impl Rig {
         self.await_report().await
     }
 
-    /// Accepts whatever is offered and waits for this end's report.
+    /// Waits for an offer, takes it if allowed to, and waits for this end's report.
     pub(crate) async fn receive(&mut self) -> Result<TransferReport> {
         loop {
             match self.next_event().await? {
@@ -255,11 +336,25 @@ impl Rig {
                     manifest,
                 } => {
                     let total: u64 = manifest.entries().iter().map(|entry| entry.len()).sum();
-                    tracing::info!(bytes = total, "accepting");
-                    self.engine.send(EngineCommand::Accept {
-                        peer: device,
-                        transfer,
-                    })?;
+                    let names: Vec<&str> = manifest
+                        .entries()
+                        .iter()
+                        .map(|entry| entry.name())
+                        .collect();
+                    if consent::decide_offer(self.options.offers, &names, total, &mut *self.asker) {
+                        tracing::info!(bytes = total, "accepting");
+                        self.engine.send(EngineCommand::Accept {
+                            peer: device,
+                            transfer,
+                        })?;
+                    } else {
+                        tracing::info!(bytes = total, "declining");
+                        self.engine.send(EngineCommand::Decline {
+                            peer: device,
+                            transfer,
+                            reason: EndReason::UserRejected,
+                        })?;
+                    }
                 }
                 EngineEvent::TransferReport { report, .. } => return Ok(*report),
                 EngineEvent::Diagnostic(Diagnostic::EngineFailed { reason }) => {
@@ -290,9 +385,16 @@ impl Rig {
             .ok_or_else(|| anyhow!("the engine stopped"))
     }
 
-    /// Takes the event stream, for a caller that wants to watch it themselves.
-    pub(crate) fn into_parts(self) -> (Engine, EngineEvents) {
-        (self.engine, self.events)
+    /// Puts this end's questions to someone other than the terminal.
+    pub(crate) fn with_asker(mut self, asker: Box<dyn Asker + Send>) -> Self {
+        self.asker = asker;
+        self
+    }
+
+    /// Takes the event stream, for a caller that wants to watch it themselves, along with
+    /// whoever answers this end's questions.
+    pub(crate) fn into_parts(self) -> (Engine, EngineEvents, Box<dyn Asker + Send>) {
+        (self.engine, self.events, self.asker)
     }
 }
 

@@ -40,6 +40,9 @@ pub(crate) enum RigEvent {
     Progress(Progress),
     Finished(Box<TransferReport>),
     Failed(String),
+    /// A yes-or-no question only a person can answer: whether to link with a new device, or
+    /// whether to take a file. The answer goes back through [`Store::answer`].
+    Question(String),
 }
 
 /// One medium as the window is currently seeing it.
@@ -88,7 +91,10 @@ pub(crate) struct Store {
     pub(crate) progress: Signal<Option<Progress>>,
     pub(crate) report: Signal<Option<TransferReport>>,
     pub(crate) chosen: Signal<Option<PathBuf>>,
+    /// The question the rig is waiting on, if any.
+    pub(crate) question: Signal<Option<String>>,
     control: Signal<Option<UnboundedSender<RigCommand>>>,
+    answers: Signal<Option<UnboundedSender<bool>>>,
 }
 
 impl Store {
@@ -102,12 +108,33 @@ impl Store {
             progress: cx.signal(None),
             report: cx.signal(None),
             chosen: cx.signal(None),
+            question: cx.signal(None),
             control: cx.signal(None),
+            answers: cx.signal(None),
         }
     }
 
-    pub(crate) fn attach(self, runtime: &mut Runtime, sender: UnboundedSender<RigCommand>) {
+    pub(crate) fn attach(
+        self,
+        runtime: &mut Runtime,
+        sender: UnboundedSender<RigCommand>,
+        answers: UnboundedSender<bool>,
+    ) {
         self.control.set(runtime, Some(sender));
+        self.answers.set(runtime, Some(answers));
+    }
+
+    /// Answers the question on screen, if there is one.
+    pub(crate) fn answer(self, runtime: &mut Runtime, yes: bool) {
+        if self.question.with_untracked(runtime, Option::is_none) {
+            return;
+        }
+        self.question.set(runtime, None);
+        self.answers.with_untracked(runtime, |answers| {
+            if let Some(answers) = answers {
+                let _ = answers.send(yes);
+            }
+        });
     }
 
     /// Sends a command, or quietly does nothing if the worker has not started yet.
@@ -159,11 +186,14 @@ impl Store {
                 self.report.set(runtime, Some(*report));
                 self.busy.set(runtime, false);
                 self.page.set(runtime, Page::Benchmark);
+                self.question.set(runtime, None);
             }
             RigEvent::Failed(reason) => {
                 self.status.set(runtime, reason);
                 self.busy.set(runtime, false);
+                self.question.set(runtime, None);
             }
+            RigEvent::Question(question) => self.question.set(runtime, Some(question)),
         }
     }
 }

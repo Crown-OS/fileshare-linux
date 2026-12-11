@@ -25,6 +25,22 @@ cargo run --release -- calibrate FILE  # each medium alone, then all at once
 cargo run --release -- ui              # the window
 ```
 
+### Who it links with, and what it takes
+
+The first time a phone links, both screens show a six-digit code and this computer asks whether
+to link. Answer only if the codes match. Once linked, the phone is remembered and not asked
+about again. With no terminal to ask on, a new device is refused. `--expect DEVICE-ID` links
+with that one device without asking (the id is printed when a device links), and
+`--trust-new-devices` links with any, which is only safe on a bench nothing else can reach.
+
+`receive` asks before it takes each file and declines when nobody can answer; `--yes` takes
+every offer, and `--max-size` (MiB) declines anything larger. Nothing is written until an offer
+is accepted, and a received file never replaces one that is already there. The window asks the
+same questions with Allow and Refuse buttons.
+
+If the phone asks for a Bluetooth PIN or passkey, the one to type is printed when the rig
+starts, and changes every run.
+
 `--mediums bluetooth,wifi,usb` picks which to use and in what order. Reports land in
 `$XDG_DATA_HOME/crownos/fileshare/reports` as JSON and per-lane CSV.
 
