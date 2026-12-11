@@ -4,6 +4,7 @@
 //! comes from `ffsp-linux`; everything above the lane comes from `ffsp-protocol`. What is here
 //! is the arrangement: which mediums to bring up, in which order, and what to do once they are.
 
+mod consent;
 mod doctor;
 mod report;
 mod selftest;
@@ -18,8 +19,10 @@ use clap::{Parser, Subcommand};
 use ffsp_protocol::medium::Medium;
 use ffsp_protocol::metrics::{CalibrationReport, StandaloneRun, TransferReport};
 
+use crate::consent::{LinkTrust, OfferConsent};
 use crate::report::ReportDirectory;
 use crate::session::{Rig, RigOptions};
+use ffsp_protocol::device::DeviceId;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -31,9 +34,23 @@ struct Cli {
     #[arg(long, value_delimiter = ',', default_value = "bluetooth,wifi,usb")]
     mediums: Vec<MediumArg>,
 
+    /// Port for the iPhone USB-tether listener (`usbnet` medium).
+    #[arg(long, default_value_t = ffsp_linux::medium::tcp::DEFAULT_PORT + ffsp_linux::medium::tcp::USB_NET_PORT_OFFSET)]
+    usbnet_port: u16,
+
     /// Where reports are written.
     #[arg(long)]
     reports: Option<PathBuf>,
+
+    /// Link only with this device, without asking. Takes the whole id, as printed when a device
+    /// links. Without it, a device this computer has never seen is asked about on the terminal.
+    #[arg(long, value_parser = consent::parse_device_id, conflicts_with = "trust_new_devices")]
+    expect: Option<DeviceId>,
+
+    /// Link with any device this computer has never seen, without asking. Anyone in Bluetooth
+    /// range or on the same network could then send files; use it only on an isolated bench.
+    #[arg(long)]
+    trust_new_devices: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -41,12 +58,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Waits for the phone, then receives whatever it offers.
+    /// Waits for the phone, then receives what it offers, asking first.
     Receive {
         #[arg(long, default_value = ".")]
         destination: PathBuf,
         #[arg(long, default_value_t = ffsp_linux::medium::tcp::DEFAULT_PORT)]
         port: u16,
+        /// Take every offer without asking. Without it, each offer is asked about on the
+        /// terminal, and declined when there is none.
+        #[arg(long)]
+        yes: bool,
+        /// Decline any offer larger than this many mebibytes.
+        #[arg(long, default_value_t = session::DEFAULT_MAX_RECEIVE_BYTES / (1024 * 1024))]
+        max_size: u64,
     },
     /// Waits for the phone, then sends a file to it.
     Send {
@@ -89,6 +113,9 @@ enum MediumArg {
     Bluetooth,
     Wifi,
     Usb,
+    /// IP over an iPhone's USB tether (ipheth). Announced as the USB medium, so it does not
+    /// contend with Wi-Fi in the scheduler. Cannot be the first medium.
+    Usbnet,
 }
 
 impl From<MediumArg> for Medium {
@@ -96,7 +123,7 @@ impl From<MediumArg> for Medium {
         match value {
             MediumArg::Bluetooth => Self::BluetoothClassic,
             MediumArg::Wifi => Self::WifiInfra,
-            MediumArg::Usb => Self::UsbAccessory,
+            MediumArg::Usb | MediumArg::Usbnet => Self::UsbAccessory,
         }
     }
 }
@@ -128,6 +155,23 @@ async fn run(cli: Cli) -> Result<()> {
             .unwrap_or_else(ReportDirectory::default_root),
     );
     let mediums: Vec<Medium> = cli.mediums.iter().copied().map(Medium::from).collect();
+    let usb_net = cli.mediums.contains(&MediumArg::Usbnet);
+    if usb_net && cli.mediums.contains(&MediumArg::Usb) {
+        anyhow::bail!(
+            "`usb` (Android accessory) and `usbnet` (iPhone tether) are both the USB lane: pick one"
+        );
+    }
+    if cli.mediums.first() == Some(&MediumArg::Usbnet) {
+        anyhow::bail!(
+            "`usbnet` joins a session; put `wifi` first, for example --mediums wifi,usbnet"
+        );
+    }
+    let usb_net_port = cli.usbnet_port;
+    let link_trust = match (cli.expect, cli.trust_new_devices) {
+        (Some(device), _) => LinkTrust::Expect(device),
+        (None, true) => LinkTrust::AnyNew,
+        (None, false) => LinkTrust::Ask,
+    };
 
     match cli.command {
         Command::Doctor => {
@@ -168,11 +212,25 @@ async fn run(cli: Cli) -> Result<()> {
             tracing::info!(path = %path.display(), "report written");
             Ok(())
         }
-        Command::Receive { destination, port } => {
+        Command::Receive {
+            destination,
+            port,
+            yes,
+            max_size,
+        } => {
             let mut rig = Rig::start(RigOptions {
                 mediums,
                 port,
                 destination,
+                usb_net,
+                usb_net_port,
+                link_trust,
+                offers: if yes {
+                    OfferConsent::Always
+                } else {
+                    OfferConsent::Ask
+                },
+                max_receive_bytes: max_size.saturating_mul(1024 * 1024),
                 ..RigOptions::default()
             })?;
             rig.bring_up().await?;
@@ -187,6 +245,9 @@ async fn run(cli: Cli) -> Result<()> {
                 mediums,
                 port,
                 destination: std::env::temp_dir().join("ffsp-inbox"),
+                usb_net,
+                usb_net_port,
+                link_trust,
                 ..RigOptions::default()
             })?;
             let peer = rig.bring_up().await?;
@@ -197,7 +258,7 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Calibrate { path, port } => {
-            let calibration = calibrate(&mediums, &path, port, &reports).await?;
+            let calibration = calibrate(&mediums, &path, port, &link_trust, &reports).await?;
             print!("{}", summarise_calibration(&calibration));
             let written = reports.write_calibration(&calibration)?;
             tracing::info!(path = %written.display(), "calibration written");
@@ -212,12 +273,13 @@ async fn calibrate(
     mediums: &[Medium],
     path: &Path,
     port: u16,
+    link_trust: &LinkTrust,
     reports: &ReportDirectory,
 ) -> Result<CalibrationReport> {
     let mut standalone = Vec::new();
     for medium in mediums {
         tracing::info!(%medium, "calibrating on its own — reconnect the phone when prompted");
-        let report = one_run(&[*medium], path, port).await?;
+        let report = one_run(&[*medium], path, port, link_trust).await?;
         print!("{}", report::summarise(&report));
         reports.write(&format!("alone-{medium}"), &report)?;
         standalone.push(StandaloneRun {
@@ -228,7 +290,7 @@ async fn calibrate(
     }
 
     tracing::info!("calibrating with every medium at once");
-    let combined_report = one_run(mediums, path, port).await?;
+    let combined_report = one_run(mediums, path, port, link_trust).await?;
     print!("{}", report::summarise(&combined_report));
     reports.write("combined", &combined_report)?;
 
@@ -243,11 +305,17 @@ async fn calibrate(
     })
 }
 
-async fn one_run(mediums: &[Medium], path: &Path, port: u16) -> Result<TransferReport> {
+async fn one_run(
+    mediums: &[Medium],
+    path: &Path,
+    port: u16,
+    link_trust: &LinkTrust,
+) -> Result<TransferReport> {
     let mut rig = Rig::start(RigOptions {
         mediums: mediums.to_vec(),
         port,
         destination: std::env::temp_dir().join("ffsp-inbox"),
+        link_trust: link_trust.clone(),
         ..RigOptions::default()
     })?;
     let peer = rig.bring_up().await?;

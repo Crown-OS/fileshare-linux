@@ -19,18 +19,20 @@ struct Window {
     app: TestApp,
     store: Store,
     commands: UnboundedReceiver<RigCommand>,
+    answers: UnboundedReceiver<bool>,
 }
 
 impl Window {
     fn open() -> anyhow::Result<Self> {
         let (sender, commands) = unbounded_channel();
+        let (answer_sender, answers) = unbounded_channel();
         let slot = Rc::new(Cell::new(None));
         let published = Rc::clone(&slot);
         let mut app = TestApp::with_size(
             component(move |cx| {
                 provide_theme(cx, Theme::light());
                 let store = Store::new(cx);
-                store.attach(cx, sender.clone());
+                store.attach(cx, sender.clone(), answer_sender.clone());
                 published.set(Some(store));
                 shell(store)
             }),
@@ -43,6 +45,7 @@ impl Window {
             app,
             store,
             commands,
+            answers,
         })
     }
 
@@ -110,5 +113,34 @@ fn receive_locks_the_actions_until_the_rig_finishes() -> anyhow::Result<()> {
     assert!(!window.receive_is_disabled());
     window.click_receive();
     assert!(matches!(window.sent().as_slice(), [RigCommand::Receive]));
+    Ok(())
+}
+
+#[test]
+fn a_question_waits_for_a_person_and_sends_their_answer() -> anyhow::Result<()> {
+    let mut window = Window::open()?;
+    assert!(!window.app.exists(role(Role::Button).name("Allow")));
+
+    window.apply(RigEvent::Question("Link with device 0a0b?".to_owned()));
+    assert!(window.app.exists(text("Link with device 0a0b?")));
+    window.app.click(role(Role::Button).name("Refuse"));
+    window.app.settle();
+    assert_eq!(window.answers.try_recv().ok(), Some(false));
+    assert!(!window.app.exists(role(Role::Button).name("Allow")));
+
+    window.apply(RigEvent::Question("Accept \"a.txt\"?".to_owned()));
+    window.app.click(role(Role::Button).name("Allow"));
+    window.app.settle();
+    assert_eq!(window.answers.try_recv().ok(), Some(true));
+    assert!(window.answers.try_recv().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_failed_run_takes_its_question_away() -> anyhow::Result<()> {
+    let mut window = Window::open()?;
+    window.apply(RigEvent::Question("Link?".to_owned()));
+    window.apply(RigEvent::Failed("the phone went away".to_owned()));
+    assert!(!window.app.exists(role(Role::Button).name("Allow")));
     Ok(())
 }

@@ -36,6 +36,12 @@ pub(crate) fn overview(store: Store) -> impl View {
         nothing,
     );
 
+    let question = show(
+        bind(move |runtime| store.question.with(runtime, Option::is_some)),
+        move || question(store),
+        nothing,
+    );
+
     vstack((
         heading("Mediums"),
         mediums,
@@ -43,11 +49,32 @@ pub(crate) fn overview(store: Store) -> impl View {
         heading("Transfer"),
         body(chosen_line),
         actions(store),
+        question,
         transfer_progress,
         divider(),
         body(store.status),
     ))
     .gap(12.0)
+}
+
+/// The rig is waiting for a person: to link with a new device, or to take a file.
+fn question(store: Store) -> impl View {
+    let text = bind(move |runtime| {
+        store
+            .question
+            .with(runtime, |question| question.clone().unwrap_or_default())
+    });
+    vstack((
+        body(text),
+        hstack((
+            button("Allow")
+                .variant(ButtonVariant::Primary)
+                .on_click(move |cx, _| store.answer(cx, true)),
+            button("Refuse").on_click(move |cx, _| store.answer(cx, false)),
+        ))
+        .gap(8.0),
+    ))
+    .gap(8.0)
 }
 
 fn medium_row(cx: &mut Cx, readiness: Signal<(Medium, bool)>) -> impl View + use<> {

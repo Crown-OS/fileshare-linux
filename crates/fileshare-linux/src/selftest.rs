@@ -7,7 +7,7 @@ use ffsp_protocol::control::TransferId;
 use ffsp_protocol::device::{Capabilities, DeviceClass, DeviceId};
 use ffsp_protocol::engine::{
     AdoptedLane, Diagnostic, Engine, EngineCommand, EngineConfig, EngineEvent, EngineEvents,
-    Tuning, start,
+    LinkPolicy, Tuning, start,
 };
 use ffsp_protocol::link::{LinkRecord, LinkStore, LinkStoreError, generate_identity};
 use ffsp_protocol::medium::{Medium, loopback_channel_pair};
@@ -149,7 +149,9 @@ fn engine(name: &str, class: DeviceClass, destination: PathBuf) -> Result<(Engin
     .with_capabilities(
         Capabilities::WIFI_INFRA | Capabilities::USB_ACCESSORY | Capabilities::BLUETOOTH_CLASSIC,
     )
-    .with_tuning(Tuning::for_power(PowerHint::Unconstrained));
+    .with_tuning(Tuning::for_power(PowerHint::Unconstrained))
+    // Both ends live in this process, so there is no stranger to ask about.
+    .with_link_policy(LinkPolicy::AcceptAll);
     Ok(start(config))
 }
 

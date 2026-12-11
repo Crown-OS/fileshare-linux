@@ -14,6 +14,9 @@ pub struct LocalInterface {
     pub name: String,
     pub address: Ipv4Addr,
     pub is_wireless: bool,
+    /// An iPhone's Personal Hotspot over USB (kernel driver `ipheth`, or `cdc_ncm` on an Apple
+    /// device on newer kernels). It gets its own lane, so it is never the Wi-Fi listener.
+    pub is_usb_tether: bool,
 }
 
 /// Picks the interface a peer on the same network can actually reach.
@@ -21,12 +24,46 @@ pub struct LocalInterface {
 /// Wireless first, because that is the medium being measured; a wired interface is still better
 /// than a tunnel.
 pub fn preferred_interface() -> Result<LocalInterface> {
-    let mut candidates = enumerate()?;
+    let mut candidates: Vec<_> = enumerate()?
+        .into_iter()
+        .filter(|interface| !interface.is_usb_tether)
+        .collect();
     candidates.sort_by_key(|interface| (!interface.is_wireless, interface.name.clone()));
     candidates
         .into_iter()
         .next()
         .ok_or(LinuxError::NoNetworkInterface)
+}
+
+/// The iPhone USB tether, if one is up and has an address.
+///
+/// Needs a default route on the interface (a high metric is fine): `address_of` asks the kernel
+/// for a route through this one device, and a tether with no route at all reads as absent.
+pub fn usb_tether_interface() -> Result<Option<LocalInterface>> {
+    let mut candidates: Vec<_> = enumerate()?
+        .into_iter()
+        .filter(|interface| interface.is_usb_tether)
+        .collect();
+    candidates.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(candidates.into_iter().next())
+}
+
+/// Is this interface an iPhone tethering link? Read from sysfs, so it needs no privileges.
+fn is_usb_tether(path: &std::path::Path) -> bool {
+    let driver = std::fs::read_link(path.join("device/driver"))
+        .ok()
+        .and_then(|link| {
+            link.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+    match driver.as_deref() {
+        Some("ipheth") => true,
+        // Recent kernels can bring an iPhone up as NCM; only Apple's vendor id counts.
+        Some("cdc_ncm") => std::fs::read_to_string(path.join("device/../idVendor"))
+            .map(|vendor| vendor.trim() == "05ac")
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// Every routable IPv4 interface that is not a tunnel.
@@ -49,6 +86,7 @@ pub fn enumerate() -> Result<Vec<LocalInterface>> {
         };
         found.push(LocalInterface {
             is_wireless: entry.path().join("wireless").exists(),
+            is_usb_tether: is_usb_tether(&entry.path()),
             name,
             address,
         });

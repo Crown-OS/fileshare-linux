@@ -11,9 +11,16 @@ pub(crate) async fn report() -> String {
     match net::enumerate() {
         Ok(interfaces) if !interfaces.is_empty() => {
             for interface in &interfaces {
+                // An iPhone USB tether is listed by name: it becomes its own lane with
+                // `--mediums wifi,usbnet`, never the Wi-Fi listener.
+                let label = if interface.is_usb_tether {
+                    "usb-tether"
+                } else {
+                    "wi-fi"
+                };
                 let _ = writeln!(
                     out,
-                    "  wi-fi        {} {} ({})",
+                    "  {label:<12} {} {} ({})",
                     tick(true),
                     interface.address,
                     interface.name
